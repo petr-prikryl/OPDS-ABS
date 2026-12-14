@@ -212,6 +212,9 @@ async def get_download_urls_from_item(
         list: A list of dictionaries containing ebook file information including:
             - ino: The inode number of the file
             - filename: The filename of the ebook
+            - ext: The file extension as reported by Audiobookshelf (e.g. ".epub")
+            - is_supplementary: True if Audiobookshelf marks the file as supplementary
+            - is_primary: True if the file is the item's primary ebook (media.ebookFile)
             - download_url: An empty string (filled in later)
             - token: The token used for authentication
     """
@@ -220,14 +223,20 @@ async def get_download_urls_from_item(
         logger.debug("Getting download URLs for item %s, username: %s, token present: %s", item_id, username, token is not None)
 
         item = await fetch_from_api(f"/items/{item_id}", username=username, token=token)
+        primary_file = (item.get("media") or {}).get("ebookFile") or {}
+        primary_ino = primary_file.get("ino")
         ebook_inos = []
         for file in item.get("libraryFiles", []):
             if "ebook" in file.get("fileType", ""):
+                file_metadata = file.get("metadata") or {}
                 file_info = {
-                    "ino":          file.get("ino"),
-                    "filename":     file.get("metadata", {}).get("filename", ""),
-                    "download_url": "",
-                    "token":        token  # Store the token with the file info
+                    "ino":              file.get("ino"),
+                    "filename":         file_metadata.get("filename", ""),
+                    "ext":              file_metadata.get("ext", ""),
+                    "is_supplementary": bool(file.get("isSupplementary")),
+                    "is_primary":       primary_ino is not None and file.get("ino") == primary_ino,
+                    "download_url":     "",
+                    "token":            token  # Store the token with the file info
                 }
                 ebook_inos.append(file_info)
                 logger.debug("Found ebook file: %s (ino: %s)", file_info['filename'], file_info['ino'])

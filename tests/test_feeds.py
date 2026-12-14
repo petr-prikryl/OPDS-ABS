@@ -119,3 +119,105 @@ def test_author_filter_matches_co_authored_items():
     assert AuthorFeedGenerator._item_matches_author(item, "author-bob", "Bob")
     assert AuthorFeedGenerator._item_matches_author(item, "author-ann", "Ann")
     assert not AuthorFeedGenerator._item_matches_author(item, "author-cy", "Cy")
+
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+ACQUISITION = "http://opds-spec.org/acquisition"
+
+MULTI_FORMAT_BOOK = {
+    "id": "item-1",
+    "addedAt": 1700000000000,
+    "media": {
+        "ebookFormat": "epub",
+        "ebookFile": {"ino": "11", "ebookFormat": "epub"},
+        "metadata": {"title": "Book", "authorName": "Ann", "genres": []},
+    },
+}
+
+
+def render_entries(book, ebook_inos):
+    """Add one book to an empty feed and return the resulting entries."""
+    generator = BaseFeedGenerator()
+    feed = generator.create_base_feed()
+    generator.add_book_to_feed(feed, book, ebook_inos, "", token="t")
+    return feed.findall("entry") + feed.findall(f"{ATOM}entry")
+
+
+def acquisition_links(entry):
+    """Return the acquisition links of an entry."""
+    return [link for link in entry.iter() if link.get("rel") == ACQUISITION]
+
+
+def test_multi_format_item_yields_one_entry_with_one_link_per_file():
+    """An epub + mobi + pdf item is one entry, three typed links, primary first."""
+    ebook_inos = [
+        {"ino": "12", "filename": "book.mobi", "ext": ".mobi", "is_supplementary": True},
+        {"ino": "13", "filename": "book.pdf", "ext": ".pdf", "is_supplementary": True},
+        {"ino": "11", "filename": "book.epub", "ext": ".epub", "is_primary": True},
+    ]
+
+    entries = render_entries(MULTI_FORMAT_BOOK, ebook_inos)
+
+    assert len(entries) == 1
+    links = acquisition_links(entries[0])
+    assert [link.get("type") for link in links] == [
+        "application/epub+zip",
+        "application/x-mobipocket-ebook",
+        "application/pdf",
+    ]
+    assert [link.get("href") for link in links] == [
+        "/opds/proxy/download/item-1/file/11",
+        "/opds/proxy/download/item-1/file/12",
+        "/opds/proxy/download/item-1/file/13",
+    ]
+    assert [link.get("title") for link in links] == ["book.epub", "book.mobi", "book.pdf"]
+    covers = [link for link in entries[0].iter() if link.get("rel") == "http://opds-spec.org/image"]
+    assert len(covers) == 1
+
+
+def test_link_type_comes_from_the_file_not_the_item_format():
+    """A .mobi in an epub item is not advertised as epub; unknown is octet-stream."""
+    ebook_inos = [
+        {"ino": "21", "filename": "other.mobi"},  # no ext: fall back to filename
+        {"ino": "22", "filename": "notes.xyz", "ext": ".xyz"},
+    ]
+
+    links = acquisition_links(render_entries(MULTI_FORMAT_BOOK, ebook_inos)[0])
+
+    assert [link.get("type") for link in links] == [
+        "application/x-mobipocket-ebook",
+        "application/octet-stream",
+    ]
+
+
+def test_primary_file_is_found_from_the_item_when_not_flagged():
+    """Without is_primary, media.ebookFile.ino still puts the primary file first."""
+    ebook_inos = [
+        {"ino": "12", "filename": "book.pdf", "ext": ".pdf"},
+        {"ino": "11", "filename": "book.epub", "ext": ".epub"},
+    ]
+
+    links = acquisition_links(render_entries(MULTI_FORMAT_BOOK, ebook_inos)[0])
+
+    assert links[0].get("href").endswith("/file/11")
+
+
+def test_item_without_ebook_files_adds_no_entry():
+    """Items with no ebook file stay out of the feed, as before."""
+    assert render_entries(MULTI_FORMAT_BOOK, []) == []
+
+
+@pytest.mark.asyncio
+async def test_download_info_keeps_extension_and_supplementary_flag():
+    """get_download_urls_from_item exposes ext, isSupplementary and the primary file."""
+    from opds_abs.api.client import get_download_urls_from_item
+
+    files = await get_download_urls_from_item("book-1", username="reader", token="user-token")
+
+    by_name = {f["filename"]: f for f in files}
+    assert set(by_name) == {"book.epub", "book.mobi", "book.pdf"}  # cover.jpg is not an ebook
+    assert by_name["book.mobi"]["ext"] == ".mobi"
+    assert by_name["book.mobi"]["is_supplementary"] is True
+    assert by_name["book.epub"]["is_supplementary"] is False
+    assert by_name["book.epub"]["is_primary"] is True
+    assert by_name["book.pdf"]["is_primary"] is False

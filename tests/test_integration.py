@@ -103,3 +103,59 @@ def test_admin_endpoints_require_an_abs_admin(client):
     """Cache administration is not available to ordinary users."""
     assert client.get("/admin/cache/stats", headers=basic("secret")).status_code == 403
     assert client.get("/admin/cache/stats", headers=basic("admin")).status_code == 200
+
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+ACQUISITION = "http://opds-spec.org/acquisition"
+
+
+def acquisition_links(entry):
+    """Return the acquisition links of an Atom entry."""
+    return [link for link in entry.findall(f"{ATOM}link") if link.get("rel") == ACQUISITION]
+
+
+def test_multi_format_item_is_one_entry_with_a_link_per_file(client):
+    """An item with epub + mobi + pdf is one entry with three typed links."""
+    response = client.get(
+        "/opds/reader/libraries/lib1/series/series-1", headers=basic("secret")
+    )
+
+    assert response.status_code == 200
+    root = etree.fromstring(response.content)
+    entries = root.findall(f"{ATOM}entry")
+    ids = [entry.findtext(f"{ATOM}id") for entry in entries]
+
+    # One entry per library item, no duplicate Atom ids.
+    assert sorted(ids) == ["book-1", "book-2"]
+
+    book_one = entries[ids.index("book-1")]
+    links = acquisition_links(book_one)
+    assert [link.get("href") for link in links] == [
+        "/opds/proxy/download/book-1/file/101",
+        "/opds/proxy/download/book-1/file/102",
+        "/opds/proxy/download/book-1/file/103",
+    ]
+    assert [link.get("type") for link in links] == [
+        "application/epub+zip",
+        "application/x-mobipocket-ebook",
+        "application/pdf",
+    ]
+    assert [link.get("title") for link in links] == ["book.epub", "book.mobi", "book.pdf"]
+
+    covers = [
+        link for link in book_one.findall(f"{ATOM}link")
+        if link.get("rel") == "http://opds-spec.org/image"
+    ]
+    assert len(covers) == 1
+
+
+def test_items_feed_has_one_entry_per_item(client):
+    """The paginated items feed lists Book One once, with all of its files."""
+    response = client.get("/opds/reader/libraries/lib1/items", headers=basic("secret"))
+
+    assert response.status_code == 200
+    entries = etree.fromstring(response.content).findall(f"{ATOM}entry")
+
+    assert len(entries) == 1
+    assert entries[0].findtext(f"{ATOM}id") == "book-1"
+    assert len(acquisition_links(entries[0])) == 3
