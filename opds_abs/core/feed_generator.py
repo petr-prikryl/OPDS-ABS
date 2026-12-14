@@ -180,17 +180,77 @@ class BaseFeedGenerator:
             log_error(e, context="Creating XML response")
             raise FeedGenerationError("Failed to generate XML response") from e
 
+    @staticmethod
+    def _ebook_file_extension(ebook):
+        """Return the lower-case extension of an ebook file without the leading dot.
+
+        Uses the extension reported by Audiobookshelf (``file.metadata.ext``) and
+        falls back to the filename for file info produced before ``ext`` was kept.
+
+        Args:
+            ebook (dict): Ebook file information from ``get_download_urls_from_item``.
+
+        Returns:
+            str: The extension, e.g. ``"epub"``, or an empty string if unknown.
+        """
+        ext = ebook.get("ext") or ""
+        if not ext:
+            filename = ebook.get("filename") or ""
+            if "." in filename:
+                ext = filename.rsplit(".", 1)[1]
+        return ext.lstrip(".").lower()
+
+    @classmethod
+    def _ebook_file_mime_type(cls, ebook):
+        """Return the MIME type of an ebook file based on its own extension.
+
+        Args:
+            ebook (dict): Ebook file information from ``get_download_urls_from_item``.
+
+        Returns:
+            str: The MIME type from ``FORMAT_TO_MIMETYPE``, or
+            ``application/octet-stream`` for unknown extensions.
+        """
+        return FORMAT_TO_MIMETYPE.get(cls._ebook_file_extension(ebook), "application/octet-stream")
+
+    @staticmethod
+    def _order_ebook_files(ebook_inos, primary_ino=None):
+        """Order the ebook files of an item so the primary ebook comes first.
+
+        The primary file is the one flagged ``is_primary`` or whose ino matches the
+        item's ``media.ebookFile.ino``. Supplementary files come after the others.
+        Files are otherwise kept in the order Audiobookshelf returned them.
+
+        Args:
+            ebook_inos (list): Ebook file information dictionaries.
+            primary_ino (str, optional): The ino of the item's primary ebook file.
+
+        Returns:
+            list: The same file dictionaries, primary first.
+        """
+        def rank(ebook):
+            is_primary = ebook.get("is_primary") or (
+                primary_ino is not None and ebook.get("ino") == primary_ino
+            )
+            if is_primary:
+                return 0
+            return 2 if ebook.get("is_supplementary") else 1
+
+        return sorted(ebook_inos, key=rank)
+
     def add_book_to_feed(self, feed, book, ebook_inos, query_filter="", token=None):
         """Add a book to the feed with all its metadata.
 
-        This method creates an OPDS entry for a book in the feed, including its metadata,
-        download links, and cover image. It handles various book formats and ensures
-        proper linking with authentication tokens when required.
+        This method creates one OPDS entry for a library item, including its metadata,
+        cover image and one acquisition link per ebook file in the item. Each link uses
+        the MIME type of that file's own extension, and the item's primary ebook file
+        is listed first. Items without any ebook file are not added.
 
         Args:
             feed (Element): The lxml Element to add the book entry to.
             book (dict): Dictionary containing book data from Audiobookshelf API.
-            ebook_inos (list): List of ebook identifier objects containing ino numbers.
+            ebook_inos (list): List of ebook file dictionaries (ino, filename, ext, ...)
+                as returned by ``get_download_urls_from_item``.
             query_filter (str, optional): Filter string to customize the entry. Defaults to "".
             token (str, optional): Authentication token to use for download links.
 
@@ -219,14 +279,34 @@ class BaseFeedGenerator:
             # Log detailed information about the book and token
             logger.debug("Adding book to feed: '%s' (ID: %s), token present: %s", book_title, book_id, effective_token is not None)
 
-            # Extract ebook format - check both direct and nested paths (for search results)
-            ebook_format = media.get("ebookFormat", media.get("ebookFile", {}).get("ebookFormat"))
-            logger.debug("Book '%s' format: %s", book_title, ebook_format)
+            # An item without ebook files has nothing to download: no entry.
+            if not ebook_inos:
+                logger.debug("Book '%s' has no ebook files, skipping", book_title)
+                return
 
-            for ebook in ebook_inos:
-                # Use external URL for client-facing download links
-                from opds_abs.config import AUDIOBOOKSHELF_EXTERNAL_URL
-                book_path = f"{AUDIOBOOKSHELF_EXTERNAL_URL}/api/items/{book_id}"
+            # Use external URL for client-facing links
+            from opds_abs.config import AUDIOBOOKSHELF_EXTERNAL_URL
+            book_path = f"{AUDIOBOOKSHELF_EXTERNAL_URL}/api/items/{book_id}"
+
+            # Cover URL doesn't need authentication
+            cover_url = f"{book_path}/cover?format=jpeg"
+            series_list = book_metadata.get("seriesName", None)
+            added_at = datetime.fromtimestamp(book.get('addedAt')/1000).strftime('%Y-%m-%d')
+
+            # Create the description content with HTML formatting
+            content_text = (
+                f"{book_metadata.get('description', '')}<br/><br/>"
+                f"{'Series: ' + series_list + '<br/>' if series_list else ''}"
+                f"Published year: {book_metadata.get('publishedYear')}<br/>"
+                f"Genres: {', '.join(book_metadata.get('genres', []))}<br/>"
+                f"Added at: {added_at}<br/>"
+            )
+
+            # One acquisition link per ebook file, primary ebook first. Each link
+            # carries the MIME type of its own file, not the item's primary format.
+            primary_ino = (media.get("ebookFile") or {}).get("ino")
+            links = []
+            for ebook in self._order_ebook_files(ebook_inos, primary_ino):
                 file_ino = ebook.get('ino')
 
                 # Use our proxy endpoint instead of direct Audiobookshelf API link
@@ -234,68 +314,54 @@ class BaseFeedGenerator:
                 download_path = f"/opds/proxy/download/{book_id}/file/{file_ino}"
                 logger.debug("Generated proxied download URL for '%s': %s", book_title, download_path)
 
-                # Cover URL doesn't need authentication
-                cover_url = f"{book_path}/cover?format=jpeg"
-                series_list = book_metadata.get("seriesName", None)
-                added_at = datetime.fromtimestamp(book.get('addedAt')/1000).strftime('%Y-%m-%d')
-
-                # Create the description content with HTML formatting
-                content_text = (
-                    f"{book_metadata.get('description', '')}<br/><br/>"
-                    f"{'Series: ' + series_list + '<br/>' if series_list else ''}"
-                    f"Published year: {book_metadata.get('publishedYear')}<br/>"
-                    f"Genres: {', '.join(book_metadata.get('genres', []))}<br/>"
-                    f"Added at: {added_at}<br/>"
+                ext = self._ebook_file_extension(ebook)
+                link_title = ebook.get("filename") or (
+                    f"{book_author} - {book_title}" + (f" ({ext.upper()})" if ext else "")
                 )
-
-                # Set the correct MIME type based on the format
-                # Default to epub if the format is unknown
-                format_lower = ebook_format.lower() if ebook_format else "epub"
-                mime_type = FORMAT_TO_MIMETYPE.get(format_lower, "application/epub+zip")
-
-                # Build the entry data structure
-                entry_data = {
-                    "entry": {
-                        "title": {"_text": book_title},
-                        "id": {"_text": book_id},
-                        "updated": {"_text": self.get_current_timestamp()},
-                        "content": {
-                            "_attrs": {"type": "html"},
-                            "_text": content_text
-                        },
-                        "author": {
-                            "name": {"_text": book_author}
-                        },
-                        "link": [
-                            {
-                                "_attrs": {
-                                    "href": download_path,
-                                    "rel": "http://opds-spec.org/acquisition",
-                                    "type": mime_type,
-                                    "title": f"{book_author} - {book_title}"
-                                }
-                            },
-                            {
-                                "_attrs": {
-                                    "href": cover_url,
-                                    "rel": "http://opds-spec.org/image",
-                                    "type": "image/jpeg"
-                                }
-                            }
-                        ]
+                links.append({
+                    "_attrs": {
+                        "href": download_path,
+                        "rel": "http://opds-spec.org/acquisition",
+                        "type": self._ebook_file_mime_type(ebook),
+                        "title": link_title
                     }
+                })
+
+            links.append({
+                "_attrs": {
+                    "href": cover_url,
+                    "rel": "http://opds-spec.org/image",
+                    "type": "image/jpeg"
+                }
+            })
+
+            # Build the entry data structure
+            entry_data = {
+                "entry": {
+                    "title": {"_text": book_title},
+                    "id": {"_text": book_id},
+                    "updated": {"_text": self.get_current_timestamp()},
+                    "content": {
+                        "_attrs": {"type": "html"},
+                        "_text": content_text
+                    },
+                    "author": {
+                        "name": {"_text": book_author}
+                    },
+                    "link": links
+                }
+            }
+
+            # Add series info if filtering by series
+            if query_filter.startswith("series"):
+                series_number = book_metadata.get('series', {}).get("sequence", "")
+                series_name = book_metadata.get('series', {}).get("name", "")
+                entry_data["entry"]["series"] = {
+                    "name": {"_text": f" - {series_name} #{series_number}"}
                 }
 
-                # Add series info if filtering by series
-                if query_filter.startswith("series"):
-                    series_number = book_metadata.get('series', {}).get("sequence", "")
-                    series_name = book_metadata.get('series', {}).get("name", "")
-                    entry_data["entry"]["series"] = {
-                        "name": {"_text": f" - {series_name} #{series_number}"}
-                    }
-
-                # Convert the dictionary to XML elements
-                dict_to_xml(feed, entry_data)
+            # Convert the dictionary to XML elements
+            dict_to_xml(feed, entry_data)
 
         except (ValueError, KeyError) as e:
             book_title = book.get("media", {}).get("metadata", {}).get("title", "Unknown")

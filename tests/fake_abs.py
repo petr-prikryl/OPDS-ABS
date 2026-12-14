@@ -53,6 +53,26 @@ AUTHORS = {
 
 SERIES = {"results": [{"id": "series-1", "name": "Saga", "books": ["book-1", "book-2"]}]}
 
+# Item details (GET /api/items/{id}). Book One has the same book in three
+# formats, listed out of order, with the epub as the primary ebook file. Items
+# not listed here get a single book.epub.
+ITEM_DETAILS = {
+    "book-1": {
+        "id": "book-1",
+        "media": {"ebookFile": {"ino": "101", "ebookFormat": "epub"}},
+        "libraryFiles": [
+            {"ino": "102", "fileType": "ebook", "isSupplementary": True,
+             "metadata": {"filename": "book.mobi", "ext": ".mobi"}},
+            {"ino": "101", "fileType": "ebook", "isSupplementary": False,
+             "metadata": {"filename": "book.epub", "ext": ".epub"}},
+            {"ino": "103", "fileType": "ebook", "isSupplementary": True,
+             "metadata": {"filename": "book.pdf", "ext": ".pdf"}},
+            {"ino": "104", "fileType": "image",
+             "metadata": {"filename": "cover.jpg", "ext": ".jpg"}},
+        ],
+    },
+}
+
 
 class Handler(BaseHTTPRequestHandler):
     """Request handler implementing the fake API."""
@@ -105,12 +125,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"results": []})
         elif path.startswith("/api/items/"):
             item_id = path.split("/")[3]
-            self._json({
+            self._json(ITEM_DETAILS.get(item_id, {
                 "id": item_id,
                 "libraryFiles": [
                     {"ino": "77", "fileType": "ebook", "metadata": {"filename": "book.epub"}}
                 ],
-            })
+            }))
         else:
             self._json({"error": "not found", "path": path}, 404)
 
